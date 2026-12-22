@@ -1,5 +1,18 @@
 # Lan Reverb
 
+[Download Lan Reverb](https://github.com/javelinmaxx/J-SONIC-LanReverb/releases/latest) · [Suite](https://github.com/javelinmaxx/J-SONIC-Processor-Suite) · [Build guide](https://github.com/javelinmaxx/J-SONIC-Processor-Suite/blob/master/docs/BUILDING.md)
+
+Build this project in the suite at `projects/LanReverb`. The parent checkout provides
+JUCE, shared DSP and UI components, and plugin versions. Run build commands from
+the suite root.
+
+```sh
+git clone --recurse-submodules --shallow-submodules --depth 1 https://github.com/javelinmaxx/J-SONIC-Processor-Suite.git
+cd J-SONIC-Processor-Suite
+cmake -S projects/LanReverb -B build/LanReverb -DCMAKE_BUILD_TYPE=Release
+cmake --build build/LanReverb --config Release --target LanReverb_VST3
+```
+
 A stereo reverb/delay for long, wide tails and high wet mixes, with automatic
 feedback resonance control. Version **0.8.5**, by **J-Sonic Team**, **2026**.
 
