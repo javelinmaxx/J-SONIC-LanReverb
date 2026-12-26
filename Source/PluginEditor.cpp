@@ -2,7 +2,6 @@
 #include "../../Shared/AnalogToggleHardware.h"
 #include "../../Shared/PanelSurface.h"
 #include "PluginEditor.h"
-#include "../../Shared/EditorScaling.h"
 #include "../../Shared/PerceptualPanelPalette.h"
 using namespace stageStyle;
 namespace
@@ -101,7 +100,7 @@ LanReverbEditor::LanReverbEditor (LanReverbProcessor& p) : AudioProcessorEditor(
         handle.end = [this,frequencyId,gainId]
         { processor.parameters.getParameter(frequencyId)->endChangeGesture(); processor.parameters.getParameter(gainId)->endChangeGesture(); };
         handle.drag = [this,i] (const juce::MouseEvent& e)
-        { moveShelf(i,e.getEventRelativeTo(this).position.transformedBy(editorScaling::transform(*this,designWidth,designHeight).inverted())); };
+        { moveShelf(i,e.getEventRelativeTo(this).position.transformedBy(folding.scale().inverted())); };
         handle.reset = [this,frequencyId,gainId]
         {
             for (const auto* id : {frequencyId,gainId})
@@ -124,20 +123,19 @@ LanReverbEditor::LanReverbEditor (LanReverbProcessor& p) : AudioProcessorEditor(
     };
     updateTapLayout();
     updateTimeMode();
-    processor.setSpectrumMonitor(true);
-    editorScaling::enable(*this,designWidth,designHeight); gpu.attach(*this); startTimerHz(20);
+    folding.enable (*this, p.parameters, designWidth,designHeight,
+    {
+        { "FEEDBACK FIELD", {24,88,692,190}, 647, 12 },
+        { "TIMING", {24,292,340,120}, 0, 2 },
+        { "SPACE", {376,292,340,120}, 0, 2 }
+    }); gpu.attach(*this); startTimerHz(20);
     dimmer.attach(*this,p.parameters,&bypass);
 }
 void LanReverbEditor::updateTapLayout()
 {
     tapsOpen = processor.tapsOpen.load();
     designHeight = tapsOpen ? 828 : 610;
-    if (getWidth() == 0) return;
-    const int w = getWidth();
-    getConstrainer()->setFixedAspectRatio(double(designWidth)/designHeight);
-    setResizeLimits(designWidth/2,designHeight/2,888,juce::roundToInt(designHeight*1.2));
-    setSize(w,juce::roundToInt(double(designHeight)*w/designWidth));
-    repaint();
+    folding.resize (designHeight);
 }
 
 void LanReverbEditor::updateTimeMode()
@@ -195,7 +193,7 @@ void LanReverbEditor::resized()
     updateShelves();
     sync.setBounds(labels[0].getBounds());
     tapTitle.setBounds(24,558,692,32);
-    const auto transform = editorScaling::transform(*this,designWidth,designHeight);
+    const auto transform = folding.scale();
     comparison.setBounds (24, 54, designWidth - 48, suitePresets::Strip::barHeight);
     comparison.setTransform (transform);
     tapTitle.setTransform(transform);
@@ -203,22 +201,28 @@ void LanReverbEditor::resized()
     for (auto& slider : sliders) slider.setTransform(transform);
     for (auto& label : labels) label.setTransform(transform);
     for (auto& handle : shelfHandles) handle.setTransform(transform);
+    folding.layout();
+    processor.setSpectrumMonitor (folding.open (0));
 }
 void LanReverbEditor::timerCallback()
 {
     if (processor.tapsOpen.load() != tapsOpen) updateTapLayout();
-    updateTimeMode(); updateShelves();
+    updateTimeMode();
+    if (folding.open (0)) updateShelves();
     if (!isShowing()) { spectrumDisplay.reset(); lastSpectrumTick=0; return; }
     const auto now=juce::Time::getMillisecondCounterHiRes()*.001;
     const auto elapsed=lastSpectrumTick>0 ? float(now-lastSpectrumTick) : .05f;
     lastSpectrumTick=now;
-    lan::Analysis next;
-    if (processor.readAnalysis(next)) analysis = next;
-    // A worker publication can briefly make a nonblocking read fail. Keep
-    // the last valid frame instead of flashing an empty plot on that tick.
-    spectrumDisplay.update(analysis,elapsed);
-    reduction = processor.reductionDb(); outputPeak = processor.peakLevel();
-    repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{24,92,692,180}));
+    if (folding.open (0))
+    {
+        lan::Analysis next;
+        if (processor.readAnalysis(next)) analysis = next;
+        // A worker publication can briefly make a nonblocking read fail. Keep
+        // the last valid frame instead of flashing an empty plot on that tick.
+        spectrumDisplay.update(analysis,elapsed);
+        reduction = processor.reductionDb(); outputPeak = processor.peakLevel();
+        repaint(folding.repaintArea ({24,92,692,180}));
+    }
     if (!tapsOpen) return;
     auto taps=processor.readTapDisplay();
     if (tapDisplay.valid && taps.valid)
@@ -228,11 +232,17 @@ void LanReverbEditor::timerCallback()
             for (size_t i=0; i<(taps.*field).size(); ++i)
                 (taps.*field)[i]=displaySmoothing::follow ((tapDisplay.*field)[i],(taps.*field)[i],elapsed);
     tapDisplay=taps;
-    repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{24,558,692,250}));
+    repaint(folding.repaintArea ({24,558,692,250}));
 }
 void LanReverbEditor::paint (juce::Graphics& g)
 {
-    g.fillAll(background); g.saveState(); g.addTransform(editorScaling::transform(*this,designWidth,designHeight));
+    g.fillAll(background);
+    folding.paint (g, [&] { paintContent (g); });
+}
+
+void LanReverbEditor::paintContent (juce::Graphics& g)
+{
+    g.saveState();
     g.setGradientFill(juce::ColourGradient(background.brighter(.015f),0,0,background.darker(.06f),0,designHeight,false)); g.fillRect(0,0,designWidth,designHeight);
     titleHint.drawHeading (g, secondary, foreground);
     const auto magentaPanel=perceptualPanel::lan;
@@ -247,6 +257,84 @@ void LanReverbEditor::paint (juce::Graphics& g)
     }
     drawPanel(g,{24,558,692,tapsOpen ? 250.f : 32.f},magentaPanel);
     g.setColour(foreground); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
+    if (folding.open (0) && g.clipRegionIntersects ({24,88,692,190})) paintFeedback (g);
+    if (!g.clipRegionIntersects ({24,558,692,250})) { g.restoreState(); return; }
+    g.setColour(foreground); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
+    g.addTransform(juce::AffineTransform::translation(0,20));
+    g.drawText("TAP DISTRIBUTION",40,545,230,18,juce::Justification::centredLeft);
+    g.fillRect(686,553,10,2);
+    if (!tapsOpen) { g.fillRect(690,549,2,10); g.restoreState(); return; }
+    g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
+    g.drawText("FIRST 3 SECONDS  /  NOMINAL REPEAT LEVEL",360,547,314,14,juce::Justification::centredRight);
+    constexpr float axisLeft=100.f, axisWidth=464.f, rowStart=613.f, rowStep=18.f;
+    const auto timeX=[&] (float seconds) { return axisLeft+axisWidth*seconds/3.f; };
+    const auto cyan=juce::Colour(0xff86c8de);
+    g.setColour(inset); g.fillRoundedRectangle(juce::Rectangle<float>(87,576,612,184),4.f);
+    for (int second=0;second<=3;++second)
+    {
+        const auto x=timeX(float(second));
+        g.setColour(grid); g.drawVerticalLine(juce::roundToInt(x),600.f,753.f);
+        g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
+        g.drawText(juce::String(second)+" s",juce::roundToInt(x)-18,582,36,14,juce::Justification::centred);
+    }
+    g.setColour(secondary); g.drawText("TAP",43,582,38,14,juce::Justification::centredLeft);
+    g.drawText("LOOP GAIN",589,582,98,14,juce::Justification::centredRight);
+    if (tapDisplay.valid)
+    {
+        for (size_t i=0;i<lan::tapRatios.size();++i)
+        {
+            const auto y=rowStart+rowStep*float(i);
+            const auto from=tapDisplay.feedbackFromSeconds[i], to=tapDisplay.feedbackToSeconds[i];
+            const auto fade=std::clamp(tapDisplay.fade[i],0.f,1.f);
+            const auto eased=fade*fade*(3.f-2.f*fade);
+            const auto current=from+eased*(to-from);
+            const auto wet=tapDisplay.wetSeconds[i];
+            const auto gainDb=tapDisplay.feedbackGainDb[i];
+            g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
+            g.drawText("T"+juce::String(int(i+1)),43,juce::roundToInt(y)-7,38,14,juce::Justification::centredLeft);
+            g.setColour(grid.withAlpha(.7f)); g.drawHorizontalLine(juce::roundToInt(y),axisLeft,axisLeft+axisWidth);
+            // Repeat stems use the current loop-gain estimate. Mixing, EQ and
+            // the limiter can change actual levels after each recirculation.
+            if (wet>=0 && wet<=3.f && current>.001f)
+                for (int repeat=0;repeat<96;++repeat)
+                {
+                    const auto seconds=wet+float(repeat)*current;
+                    if (seconds>3.f) break;
+                    const auto db=tapDisplay.injectionGainDb[i]+float(repeat)*gainDb;
+                    const auto level=std::clamp((db+60.f)/60.f,0.f,1.f);
+                    if (level<=0) continue;
+                    const auto x=timeX(seconds);
+                    g.setColour(amber.withAlpha(repeat==0 ? .7f : .2f+.5f*level));
+                    g.drawLine(x,y+3.f,x,y+3.f-10.f*level,repeat==0 ? 1.5f : 1.f);
+                }
+            if (from>=0 && from<=3.f && to>=0 && to<=3.f && std::abs(to-from)>.0002f)
+            {
+                g.setColour(amber.withAlpha(.45f)); g.drawLine(timeX(from),y-6.f,timeX(to),y-6.f,2.f);
+                g.fillEllipse(timeX(to)-2.f,y-8.f,4.f,4.f);
+            }
+            const auto target=tapDisplay.feedbackTargetSeconds[i];
+            if (target>=0 && target<=3.f && std::abs(target-to)>.0002f)
+            { g.setColour(amber.withAlpha(.3f)); g.drawEllipse(timeX(target)-2.5f,y-8.5f,5.f,5.f,1.f); }
+            if (current>=0 && current<=3.f)
+            { g.setColour(amber); g.fillEllipse(timeX(current)-3.f,y-9.f,6.f,6.f); }
+            if (wet>=0 && wet<=3.f)
+            { g.setColour(cyan); g.fillEllipse(timeX(wet)-2.5f,y-2.5f,5.f,5.f); }
+            g.setColour(foreground); g.setFont(juce::FontOptions(9.f));
+            g.drawText(juce::String(gainDb>=0 ? "+" : "")+juce::String(gainDb,1)+" dB",588,juce::roundToInt(y)-7,98,14,juce::Justification::centredRight);
+        }
+    }
+    else { g.setColour(secondary); g.drawText("Waiting for audio",100,650,464,18,juce::Justification::centred); }
+    g.setColour(cyan); g.fillEllipse(44.f,770.f,5.f,5.f);
+    g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
+    g.drawText("WET PICKUP",54,765,89,15,juce::Justification::centredLeft);
+    g.setColour(amber); g.fillEllipse(152.f,768.f,6.f,6.f);
+    g.setColour(secondary); g.drawText("MOVING FEEDBACK TAP",163,765,168,15,juce::Justification::centredLeft);
+    g.drawText("STEM HEIGHT: -60 TO 0 dB",470,765,216,15,juce::Justification::centredRight);
+    g.restoreState();
+}
+
+void LanReverbEditor::paintFeedback (juce::Graphics& g)
+{
     g.drawText("FEEDBACK FIELD",40,100,230,20,juce::Justification::centredLeft);
     const auto settings = processor.settings(); const auto active = settings.automatic;
     g.setColour(amber); g.setFont(juce::FontOptions(10.f));
@@ -345,76 +433,4 @@ void LanReverbEditor::paint (juce::Graphics& g)
     g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
     g.drawText("INPUT / GOLD: FEEDBACK / CYAN: WET EQ",40,258,310,16,juce::Justification::centredLeft);
     g.drawText("OUT "+juce::String(juce::Decibels::gainToDecibels(outputPeak,-100.f),1)+" dBFS",500,258,198,16,juce::Justification::centredRight);
-    g.setColour(foreground); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
-    g.addTransform(juce::AffineTransform::translation(0,20));
-    g.drawText("TAP DISTRIBUTION",40,545,230,18,juce::Justification::centredLeft);
-    g.fillRect(686,553,10,2);
-    if (!tapsOpen) { g.fillRect(690,549,2,10); g.restoreState(); return; }
-    g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
-    g.drawText("FIRST 3 SECONDS  /  NOMINAL REPEAT LEVEL",360,547,314,14,juce::Justification::centredRight);
-    constexpr float axisLeft=100.f, axisWidth=464.f, rowStart=613.f, rowStep=18.f;
-    const auto timeX=[&] (float seconds) { return axisLeft+axisWidth*seconds/3.f; };
-    const auto cyan=juce::Colour(0xff86c8de);
-    g.setColour(inset); g.fillRoundedRectangle(juce::Rectangle<float>(87,576,612,184),4.f);
-    for (int second=0;second<=3;++second)
-    {
-        const auto x=timeX(float(second));
-        g.setColour(grid); g.drawVerticalLine(juce::roundToInt(x),600.f,753.f);
-        g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
-        g.drawText(juce::String(second)+" s",juce::roundToInt(x)-18,582,36,14,juce::Justification::centred);
-    }
-    g.setColour(secondary); g.drawText("TAP",43,582,38,14,juce::Justification::centredLeft);
-    g.drawText("LOOP GAIN",589,582,98,14,juce::Justification::centredRight);
-    if (tapDisplay.valid)
-    {
-        for (size_t i=0;i<lan::tapRatios.size();++i)
-        {
-            const auto y=rowStart+rowStep*float(i);
-            const auto from=tapDisplay.feedbackFromSeconds[i], to=tapDisplay.feedbackToSeconds[i];
-            const auto fade=std::clamp(tapDisplay.fade[i],0.f,1.f);
-            const auto eased=fade*fade*(3.f-2.f*fade);
-            const auto current=from+eased*(to-from);
-            const auto wet=tapDisplay.wetSeconds[i];
-            const auto gainDb=tapDisplay.feedbackGainDb[i];
-            g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
-            g.drawText("T"+juce::String(int(i+1)),43,juce::roundToInt(y)-7,38,14,juce::Justification::centredLeft);
-            g.setColour(grid.withAlpha(.7f)); g.drawHorizontalLine(juce::roundToInt(y),axisLeft,axisLeft+axisWidth);
-            // Repeat stems use the current loop-gain estimate. Mixing, EQ and
-            // the limiter can change actual levels after each recirculation.
-            if (wet>=0 && wet<=3.f && current>.001f)
-                for (int repeat=0;repeat<96;++repeat)
-                {
-                    const auto seconds=wet+float(repeat)*current;
-                    if (seconds>3.f) break;
-                    const auto db=tapDisplay.injectionGainDb[i]+float(repeat)*gainDb;
-                    const auto level=std::clamp((db+60.f)/60.f,0.f,1.f);
-                    if (level<=0) continue;
-                    const auto x=timeX(seconds);
-                    g.setColour(amber.withAlpha(repeat==0 ? .7f : .2f+.5f*level));
-                    g.drawLine(x,y+3.f,x,y+3.f-10.f*level,repeat==0 ? 1.5f : 1.f);
-                }
-            if (from>=0 && from<=3.f && to>=0 && to<=3.f && std::abs(to-from)>.0002f)
-            {
-                g.setColour(amber.withAlpha(.45f)); g.drawLine(timeX(from),y-6.f,timeX(to),y-6.f,2.f);
-                g.fillEllipse(timeX(to)-2.f,y-8.f,4.f,4.f);
-            }
-            const auto target=tapDisplay.feedbackTargetSeconds[i];
-            if (target>=0 && target<=3.f && std::abs(target-to)>.0002f)
-            { g.setColour(amber.withAlpha(.3f)); g.drawEllipse(timeX(target)-2.5f,y-8.5f,5.f,5.f,1.f); }
-            if (current>=0 && current<=3.f)
-            { g.setColour(amber); g.fillEllipse(timeX(current)-3.f,y-9.f,6.f,6.f); }
-            if (wet>=0 && wet<=3.f)
-            { g.setColour(cyan); g.fillEllipse(timeX(wet)-2.5f,y-2.5f,5.f,5.f); }
-            g.setColour(foreground); g.setFont(juce::FontOptions(9.f));
-            g.drawText(juce::String(gainDb>=0 ? "+" : "")+juce::String(gainDb,1)+" dB",588,juce::roundToInt(y)-7,98,14,juce::Justification::centredRight);
-        }
-    }
-    else { g.setColour(secondary); g.drawText("Waiting for audio",100,650,464,18,juce::Justification::centred); }
-    g.setColour(cyan); g.fillEllipse(44.f,770.f,5.f,5.f);
-    g.setColour(secondary); g.setFont(juce::FontOptions(9.f));
-    g.drawText("WET PICKUP",54,765,89,15,juce::Justification::centredLeft);
-    g.setColour(amber); g.fillEllipse(152.f,768.f,6.f,6.f);
-    g.setColour(secondary); g.drawText("MOVING FEEDBACK TAP",163,765,168,15,juce::Justification::centredLeft);
-    g.drawText("STEM HEIGHT: -60 TO 0 dB",470,765,216,15,juce::Justification::centredRight);
-    g.restoreState();
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include "../../Shared/CollapsiblePanel.h"
 #include "../../Shared/PresetStrip.h"
 #include "../../Shared/EditorDimming.h"
 #include "../../Shared/PluginGpuRenderer.h"
@@ -15,6 +16,9 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 private:
+    CollapsiblePanel folding;
+    void paintFeedback (juce::Graphics&);
+    void paintContent (juce::Graphics&);
     pluginGpu::Renderer gpu;
     void timerCallback() override;
     void updateTimeMode();
